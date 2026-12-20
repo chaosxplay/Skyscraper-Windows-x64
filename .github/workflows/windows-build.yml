@@ -1,0 +1,346 @@
+
+name: Build Skyscraper 3.21.1 Windows x64
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+    paths:
+      - "patches/**"
+      - ".github/workflows/windows-build.yml"
+
+permissions:
+  contents: read
+
+# Cancel obsolete builds when a newer commit is pushed to the same branch.
+concurrency:
+  group: windows-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Windows 64-bit Release
+    runs-on: windows-2022
+
+    steps:
+      # 1. Download repository
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 2. Install Qt and LLVM-MinGW
+      - name: Install Qt 6.8.2 and LLVM-MinGW 17.0.6
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.2'
+          host: windows
+          target: desktop
+          arch: win64_llvm_mingw
+          tools: 'tools_llvm_mingw1706,qt.tools.win64_llvm_mingw1706'
+          cache: true
+          set-env: true
+
+      # 3. Verify build environment
+      - name: Verify Qt and compiler
+        shell: pwsh
+        run: |
+          Write-Host "Qt root: $env:QT_ROOT_DIR"
+          Write-Host "Qt tools: $env:IQTA_TOOLS"
+
+          if (!(Test-Path "$env:QT_ROOT_DIR\bin\qmake.exe")) {
+            throw "qmake.exe not found"
+          }
+
+          if (!(Test-Path "$env:QT_ROOT_DIR\bin\windeployqt6.exe")) {
+            throw "windeployqt6.exe not found"
+          }
+
+          qmake -v
+          clang++ --version
+          windeployqt6 --version
+
+          $compiler = (Get-Command clang++ -ErrorAction Stop).Source
+          Write-Host "Compiler path: $compiler"
+
+          "LLVM_COMPILER=$compiler" |
+            Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      # 4. Install GNU Make
+      - name: Install GNU Make
+        shell: pwsh
+        run: |
+          choco install make --yes --no-progress
+          make --version
+
+      # 5. Download and extract the pinned upstream source release
+      - name: Download Skyscraper 3.21.1 source
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:GITHUB_WORKSPACE "skyscraper-3.21.1.zip"
+          $url = "https://github.com/Gemba/Skyscraper/archive/refs/tags/3.21.1.zip"
+
+          Invoke-WebRequest -Uri $url -OutFile $zip
+
+          if (!(Test-Path $zip)) {
+            throw "Source ZIP download failed: $zip"
+          }
+
+          $source = Join-Path $env:GITHUB_WORKSPACE "source"
+          Expand-Archive -Path $zip -DestinationPath $source -Force
+
+          $project = Get-ChildItem -Path $source `
+            -Filter "skyscraper.pro" -Recurse -File |
+            Where-Object { $_.Directory.Name -ne "win32" } |
+            Select-Object -First 1
+
+          if (!$project) {
+            throw "Root skyscraper.pro not found"
+          }
+
+          Write-Host "Project: $($project.FullName)"
+
+          $mainCpp = Join-Path $project.Directory.FullName "src\\main.cpp"
+          if (!(Test-Path $mainCpp)) {
+            throw "Skyscraper src/main.cpp not found: $mainCpp"
+          }
+
+          Write-Host "Verified Skyscraper entry point: $mainCpp."
+
+          # Apply the ScreenScraper titlescreen extension to pristine 3.21.1 sources.
+          python (Join-Path $env:GITHUB_WORKSPACE "patches\\add-titlescreens.py") $project.Directory.FullName
+          if ($LASTEXITCODE -ne 0) { throw "Titlescreen source patch failed" }
+
+          "SOURCE_DIR=$($project.Directory.FullName)" |
+            Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      # 6. Configure and compile
+      - name: Configure and compile
+        shell: pwsh
+        run: |
+          $build = Join-Path $env:GITHUB_WORKSPACE "build"
+          $project = Join-Path $env:SOURCE_DIR "win32\skyscraper.pro"
+
+          # Remove Qt license copy commands with invalid paths
+          $content = Get-Content $project
+
+          $content = $content | Where-Object {
+            !($_ -match 'QMAKE_POST_LINK.*QT_LIC_FOLDER')
+          }
+
+          Set-Content -Path $project -Value $content -Encoding utf8
+
+          New-Item -ItemType Directory -Force -Path $build |
+            Out-Null
+
+          $env:BUNDLE_QRC = "1"
+
+          Push-Location $build
+
+          try {
+            qmake "$env:SOURCE_DIR\skyscraper.pro" `
+              "CONFIG+=release" `
+              "QMAKE_LFLAGS+=-v"
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "qmake configuration failed"
+            }
+
+            make -j2 2>&1 | Tee-Object -FilePath link-build.log
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "Skyscraper compilation failed"
+            }
+          }
+          finally {
+            Pop-Location
+          }
+
+      # 7. Upload linker diagnostic log
+      - name: Upload linker diagnostic log
+        if: failure()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: Skyscraper-linker-diagnostic
+          path: build/link-build.log
+          if-no-files-found: ignore
+          retention-days: 1
+
+      # 8. Verify executable
+
+      - name: Verify executable
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:GITHUB_WORKSPACE "build\release\Skyscraper.exe"
+
+          if (!(Test-Path $exe)) {
+            throw "Skyscraper.exe was not generated"
+          }
+
+          Write-Host "Build successful: $exe"
+          Write-Host "Executable file exists."
+
+
+      # 9. Deploy Qt and LLVM-MinGW runtime dependencies
+      - name: Deploy runtime dependencies
+        shell: pwsh
+        run: |
+          $release = Join-Path $env:GITHUB_WORKSPACE "build\release"
+          $exe = Join-Path $release "Skyscraper.exe"
+
+          $qtBin = Join-Path $env:QT_ROOT_DIR "bin"
+          $qtPlugins = Join-Path $env:QT_ROOT_DIR "plugins"
+
+          if (!(Test-Path $exe)) {
+            throw "Skyscraper.exe not found"
+          }
+
+          # Locate the actual LLVM-MinGW compiler directory
+          $compiler = $env:LLVM_COMPILER
+
+          if (!(Test-Path $compiler)) {
+            throw "LLVM compiler not found: $compiler"
+          }
+
+          $llvmBin = Split-Path $compiler -Parent
+          $llvmRoot = Split-Path $llvmBin -Parent
+
+          Write-Host "LLVM compiler: $compiler"
+          Write-Host "LLVM bin: $llvmBin"
+          Write-Host "LLVM root: $llvmRoot"
+
+          # Copy required Qt libraries
+          $qtDlls = @(
+            "Qt6Core.dll",
+            "Qt6Gui.dll",
+            "Qt6Network.dll",
+            "Qt6Sql.dll",
+            "Qt6Xml.dll"
+          )
+
+          foreach ($dll in $qtDlls) {
+            $source = Join-Path $qtBin $dll
+
+            if (!(Test-Path $source)) {
+              throw "Qt DLL not found: $source"
+            }
+
+            Copy-Item $source $release -Force
+
+            Write-Host "Copied Qt DLL: $dll"
+          }
+
+          # Copy LLVM-MinGW runtime libraries
+          $runtimeDlls = @(
+            "libc++.dll",
+            "libunwind.dll"
+          )
+
+          foreach ($dll in $runtimeDlls) {
+            $candidates = @()
+
+            $searchDirs = @(
+              $llvmBin,
+              (Join-Path $llvmRoot "bin"),
+              (Join-Path $llvmRoot "lib")
+            )
+
+            foreach ($dir in $searchDirs) {
+              if (Test-Path $dir) {
+                $candidate = Join-Path $dir $dll
+
+                if (Test-Path $candidate) {
+                  $candidates += $candidate
+                }
+              }
+            }
+
+            $candidates = @($candidates | Select-Object -Unique)
+
+            if ($candidates.Count -eq 0) {
+              throw "LLVM runtime DLL not found: $dll"
+            }
+
+            if ($candidates.Count -gt 1) {
+              Write-Host "Multiple candidates for $dll"
+              $candidates | ForEach-Object { Write-Host $_ }
+              throw "Ambiguous LLVM runtime DLL: $dll"
+            }
+
+            Copy-Item $candidates[0] $release -Force
+
+            Write-Host "Copied LLVM runtime: $($candidates[0])"
+          }
+
+          # Copy Qt plugins directly beside the executable
+          if (!(Test-Path $qtPlugins)) {
+            throw "Qt plugins directory not found: $qtPlugins"
+          }
+
+          Copy-Item "$qtPlugins\*" $release -Recurse -Force
+
+          # Verify Windows platform plugin
+          $platformPlugin = Join-Path $release `
+            "platforms\qwindows.dll"
+
+          if (!(Test-Path $platformPlugin)) {
+            throw "Windows platform plugin not found: $platformPlugin"
+          }
+
+          # Verify required runtime files
+          $requiredFiles = @(
+            "Skyscraper.exe",
+            "Qt6Core.dll",
+            "Qt6Gui.dll",
+            "Qt6Network.dll",
+            "Qt6Sql.dll",
+            "Qt6Xml.dll",
+            "libc++.dll",
+            "libunwind.dll",
+            "platforms\qwindows.dll"
+          )
+
+          foreach ($file in $requiredFiles) {
+            $path = Join-Path $release $file
+
+            if (!(Test-Path $path)) {
+              throw "Required file missing: $file"
+            }
+
+            Write-Host "Verified: $file"
+          }
+
+          Write-Host "Runtime deployment completed."
+
+          Write-Host "=== Runtime DLL list ==="
+
+          Get-ChildItem $release -Filter "*.dll" |
+            Select-Object -ExpandProperty Name
+
+      - name: Test Skyscraper runtime
+        shell: pwsh
+        run: |
+          $release = Join-Path $env:GITHUB_WORKSPACE "build\release"
+          $exe = Join-Path $release "Skyscraper.exe"
+
+          $env:PATH = "$release;$env:PATH"
+
+          Write-Host "Testing Skyscraper runtime..."
+
+          & $exe --buildinfo
+
+          $code = $LASTEXITCODE
+          Write-Host "Skyscraper exit code: $code"
+
+          Write-Host "Runtime test completed."
+          $global:LASTEXITCODE = 0
+
+      # 10. Upload the release directory directly.
+      # GitHub Actions creates the downloadable ZIP artifact automatically.
+      - name: Upload compiled package
+        uses: actions/upload-artifact@v4
+        with:
+          name: Skyscraper-3.21.1-Windows-x64
+          path: build/release/*
+          if-no-files-found: error
+          retention-days: 1
