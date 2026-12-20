@@ -99,7 +99,7 @@ jobs:
 
           Write-Host "Project: $($project.FullName)"
 
-          $mainCpp = Join-Path $project.Directory.FullName "src\\main.cpp"
+          $mainCpp = Join-Path $project.Directory.FullName "src\main.cpp"
           if (!(Test-Path $mainCpp)) {
             throw "Skyscraper src/main.cpp not found: $mainCpp"
           }
@@ -107,7 +107,7 @@ jobs:
           Write-Host "Verified Skyscraper entry point: $mainCpp."
 
           # Apply the ScreenScraper titlescreen extension to pristine 3.21.1 sources.
-          python (Join-Path $env:GITHUB_WORKSPACE "patches\\add-titlescreens.py") $project.Directory.FullName
+          python (Join-Path $env:GITHUB_WORKSPACE "patches\add-titlescreens.py") $project.Directory.FullName
           if ($LASTEXITCODE -ne 0) { throw "Titlescreen source patch failed" }
 
           "SOURCE_DIR=$($project.Directory.FullName)" |
